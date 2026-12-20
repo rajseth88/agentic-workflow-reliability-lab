@@ -1,8 +1,11 @@
 # Agentic Workflow Reliability Lab
 
-Reproducible experiments exploring reliability challenges in agentic workflows.
-The focus is correctness, side effects, state, and failure recovery, not chatbot
-capabilities. These are small engineering experiments, not production-ready systems.
+**These are workflow reliability tests. They make no LLM calls.** LangGraph
+coordinates Python functions, and SQLite stores synthetic tickets and workflow
+checkpoints. No model API keys or paid inference are required.
+
+Each experiment includes a scenario diagram. When adding a workflow, include
+its decision or failure point, recovery path, and expected outcome.
 
 ## Experiment #1: Idempotent Tool Execution
 
@@ -31,12 +34,14 @@ LangGraph orchestrates `START -> execute_ticket -> END` and merges the returned
 ticket ID into workflow state. Every invocation executes the tool again.
 **The SQLite-backed tool, not LangGraph, enforces idempotency.**
 
-## Architecture
+### Scenario
 
 ```mermaid
 flowchart LR
-    G["LangGraph workflow"] --> T["Ticket tool: create_ticket"]
-    T --> D[("SQLite: UNIQUE operation_id")]
+    A["Create ticket for OP-001"] --> B["SQLite commits one ticket"]
+    B --> C["Repeat request with OP-001"]
+    C --> D["Unique operation ID blocks duplicate insert"]
+    D --> E["Return original ticket ID · one row"]
 ```
 
 The database constraint prevents duplicate operation IDs within one database.
@@ -58,9 +63,13 @@ python experiments/01_idempotency/workflow.py
 python -m pytest -q experiments/01_idempotency
 ```
 
-Only LangGraph and pytest are installed explicitly; SQLite is part of Python's
-standard library. These direct dependency versions are pinned in the command,
-but their transitive dependencies are not locked.
+Experiments 1–3 use LangGraph, pytest, and Python's built-in SQLite support.
+For Experiment 4 or the full suite, also install the SQLite checkpointer
+in the same virtual environment (Python 3.12 recommended).
+
+```bash
+python -m pip install "langgraph==0.6.11" "langgraph-checkpoint==3.0.1" "langgraph-checkpoint-sqlite>=3,<4"
+```
 
 The workflow invokes the same request twice. Both results should contain the same
 ticket ID; do not depend on its numeric value when an existing database is present.
@@ -88,6 +97,15 @@ dependency; this experiment does not exercise HTTP requests.
 
 ## Experiment #2 — Success-Then-Crash and Safe Replay
 
+```mermaid
+flowchart TD
+    A["Create ticket"] --> B["SQLite commits ticket"]
+    B --> C["Crash before the node returns its ticket ID"]
+    C --> D["Start a fresh graph with the same operation ID"]
+    D --> E["Call create_ticket again"]
+    E --> F["Recover original ID · one committed ticket"]
+```
+
 **Invariant** — After a successful mock-ticket commit, a workflow crash and
 replay of the same logical operation must leave exactly one committed ticket
 with the original ticket ID.
@@ -114,6 +132,18 @@ python -m pytest -q experiments
 
 ## Experiment #3 — Unknown outcomes and explicit reconciliation
 
+```mermaid
+flowchart TD
+    A["Attempt ticket creation"] -->|Success| B["Return ticket ID"]
+    A -->|Timeout| C{"Look up operation ID"}
+    C -->|Matching ticket| B
+    C -->|Different issue| D["Reject conflict"]
+    C -->|Confirmed absent| E["Retry once with the same operation ID"]
+    C -->|Lookup failed| F["Stop with UNKNOWN"]
+    E -->|Timeout| F
+    E -->|Success| B
+```
+
 Experiment #2 replays the write directly. Here a timeout triggers a read
 before the workflow decides whether to write again. The tests simulate a
 timeout either before a write starts or after it commits. Both look identical
@@ -138,19 +168,48 @@ sequence, returned outcomes, and database contents using synthetic tickets.
 The graph has no durable resume mechanism. A new invocation starts a new
 write attempt, so callers should avoid automatically resubmitting `UNKNOWN`.
 
+## Experiment #4 — Durable checkpoints and restart recovery
+
+```mermaid
+flowchart TD
+    A["Validate request"] --> B["Commit ticket in tickets.db"]
+    B --> C["Save ticket ID and pending step in checkpoints.db"]
+    C --> D["Child process exits during finalization"]
+    D --> E["Rebuild graph and reopen the same checkpoint database"]
+    E --> F["Resume with the same thread_id and no new input"]
+    F --> G["Finish pending work · no second ticket call"]
+```
+
+**Invariant** — Once the ticket step is checkpointed, recovery must finish
+the pending step without calling the ticket tool again.
+
+A fast in-memory test checks the resume path after an exception. The separate
+process recovery test requires the SQLite checkpointer and is skipped when
+that package is missing. Only the process test exercises durable recovery.
+
+The process test starts a disposable child process. With `durability="sync"`,
+LangGraph persists the completed step before starting the next one. The child
+exits abruptly as it enters `finalize`. The parent opens a new `SqliteSaver`,
+checks that only `finalize` is pending, then calls `graph.invoke(None, config)`.
+The recovered graph fails the test if it attempts another write. A separate
+query checks that the original ticket remains the only row.
+
+The `thread_id` identifies the workflow history. The `operation_id` identifies
+the ticket write. A crash between ticket commit and checkpoint persistence
+can still require the idempotent replay shown in Experiment #2.
+
+Run `python -m pytest -q experiments/04_checkpoint_recovery` from the repository
+root after installing the SQLite checkpointer.
+
 ## Limitations
 
 - Ticket creation is a local SQLite-backed mock, not an external ticketing API.
 - Concurrent invocation and database-lock contention are not tested. Uniqueness
   prevents duplicate rows, but contending requests may fail with a database-lock error.
 - Experiment #2 simulates a crash with an exception in the same process.
-  The caller must retain the original request for replay. Process termination,
-  LangGraph checkpointing, and automatic recovery remain untested.
+  The caller must retain the original request for replay. Experiment #4
+  explicitly initiates recovery from another process. It does not implement
+  automatic process supervision.
 - SQLite cannot make independently executed external side effects transactional.
   This experiment provides no exactly-once guarantee for those effects.
 - Payload comparison covers only `issue_id`; no broader request schema is modeled.
-
-## Next Experiments
-
-- **Durable workflow state and recovery:** explore checkpointing and resuming work
-  after interruption.
