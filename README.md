@@ -43,7 +43,7 @@ The database constraint prevents duplicate operation IDs within one database.
 The tool checks that a retry's issue ID matches the stored request. This is
 insert-first conflict handling, not an application-level check-then-insert race.
 
-## Reproduce the Experiment
+## Setup and run Experiment #1
 
 Prerequisites: Python 3.9 or newer with `venv` support and SQLite 3.24.0 or newer
 for the UPSERT syntax. The commands below were verified with Python 3.9.6 and SQLite 3.51.0.
@@ -55,7 +55,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install "langgraph==0.6.11" "pytest==8.4.2"
 python experiments/01_idempotency/workflow.py
-python -m pytest -q
+python -m pytest -q experiments/01_idempotency
 ```
 
 Only LangGraph and pytest are installed explicitly; SQLite is part of Python's
@@ -71,7 +71,7 @@ The database and its journal/WAL/SHM files are excluded by `.gitignore`; no data
 is required in the clone. The tests use temporary databases and unique operation
 IDs, leaving the experiment's local database untouched.
 
-## Verified Behavior
+## Experiment #1 verified behavior
 
 The existing tests in `experiments/01_idempotency/test_workflow.py` verify:
 
@@ -86,21 +86,71 @@ That macOS run also emitted an `urllib3` compatibility warning because Apple's
 Python uses LibreSSL. Prefer an OpenSSL-backed Python distribution for that
 dependency; this experiment does not exercise HTTP requests.
 
+## Experiment #2 — Success-Then-Crash and Safe Replay
+
+**Invariant** — After a successful mock-ticket commit, a workflow crash and
+replay of the same logical operation must leave exactly one committed ticket
+with the original ticket ID.
+
+In `experiments/02_crash_recovery/crash_recovery.py`, the LangGraph node calls
+Experiment #1's `create_ticket`. SQLite commits before the call returns.
+With `crash_after_commit=True`, the node then raises `SimulatedCrash` before
+it can return the ticket ID to LangGraph.
+
+`test_crash_recovery.py` uses a temporary database and synthetic input.
+It opens a separate SQLite connection after the exception and checks that
+exactly one ticket exists for the request. It then builds a fresh graph and
+replays the same `issue_id` and `operation_id`. The store's unique constraint
+prevents a duplicate insert. The test checks both the returned ticket ID and
+the full contents of the table against the original row.
+
+From the repository root, use the environment configured above to run
+Experiment #2 alone or all experiments together.
+
+```bash
+python -m pytest -q experiments/02_crash_recovery
+python -m pytest -q experiments
+```
+
+## Experiment #3 — Unknown outcomes and explicit reconciliation
+
+Experiment #2 replays the write directly. Here a timeout triggers a read
+before the workflow decides whether to write again. The tests simulate a
+timeout either before a write starts or after it commits. Both look identical
+to the caller.
+
+| Observation | LangGraph decision |
+| --- | --- |
+| Write returns normally | Return `SUCCESS` without a lookup |
+| Lookup finds a matching ticket | Return `SUCCESS` with its ID and skip the retry |
+| Lookup finds a different issue for the same operation | Raise a conflict error |
+| Lookup confirms absence | Retry once with the original operation ID |
+| Lookup fails or the retry times out | End with `UNKNOWN` and leave recovery to the caller |
+
+The read uses a separate, read-only connection to the initialized SQLite
+store. A missing database cannot establish absence. In this synchronous
+simulation no original write remains in flight. An eventually consistent
+service could return an empty result while a write is still pending.
+The unique operation ID remains the duplicate protection.
+
+Run `python -m pytest -q experiments/03_reconciliation` to check the call
+sequence, returned outcomes, and database contents using synthetic tickets.
+The graph has no durable resume mechanism. A new invocation starts a new
+write attempt, so callers should avoid automatically resubmitting `UNKNOWN`.
+
 ## Limitations
 
 - Ticket creation is a local SQLite-backed mock, not an external ticketing API.
 - Concurrent invocation and database-lock contention are not tested. Uniqueness
   prevents duplicate rows, but contending requests may fail with a database-lock error.
-- No LangGraph checkpointing, workflow crash recovery, or tested crash-window behavior.
+- Experiment #2 simulates a crash with an exception in the same process.
+  The caller must retain the original request for replay. Process termination,
+  LangGraph checkpointing, and automatic recovery remain untested.
 - SQLite cannot make independently executed external side effects transactional.
   This experiment provides no exactly-once guarantee for those effects.
 - Payload comparison covers only `issue_id`; no broader request schema is modeled.
 
 ## Next Experiments
 
-- **Success-then-crash window:** investigate a side effect succeeding before its result
-  is durably recorded.
-- **Reconciliation and safe retries:** determine prior outcomes before retrying
-  uncertain operations.
 - **Durable workflow state and recovery:** explore checkpointing and resuming work
   after interruption.
