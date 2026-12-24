@@ -63,7 +63,7 @@ python experiments/01_idempotency/workflow.py
 python -m pytest -q experiments/01_idempotency
 ```
 
-Experiments 1–3 use LangGraph, pytest, and Python's built-in SQLite support.
+Experiments 1–3 and 5 use the dependencies above and Python's built-in SQLite support.
 For Experiment 4 or the full suite, also install the SQLite checkpointer
 in the same virtual environment (Python 3.12 recommended).
 
@@ -201,11 +201,68 @@ can still require the idempotent replay shown in Experiment #2.
 Run `python -m pytest -q experiments/04_checkpoint_recovery` from the repository
 root after installing the SQLite checkpointer.
 
+## Experiment #5 — Concurrent duplicate execution
+
+```mermaid
+flowchart TD
+    A["Two workers wait at a barrier"] --> B["Worker A submits OP-005"]
+    A --> C["Worker B submits OP-005"]
+    B --> D["SQLite serializes the writes"]
+    C --> D
+    D --> E["First insert commits one ticket"]
+    E --> F["Duplicate insert skips the existing operation ID"]
+    F --> G["Both workers return the same ticket ID"]
+```
+
+**Invariant** — Two successful calls for the same operation and issue must
+return the same ticket and leave exactly one committed row.
+
+Both threads call Experiment #1's unchanged ticket tool using separate
+connections to the same temporary database. The barrier synchronizes their
+start. The scheduler still determines how much the writes overlap. A third
+connection reads the entire table after both workers finish.
+
+A second test holds a write lock with `BEGIN IMMEDIATE` and sets the duplicate
+call's SQLite timeout to zero. That call fails immediately. After the lock
+is released, the test verifies the original row, retries with the same ID,
+and checks that the row remains unchanged. Duplicate protection can hold
+even when a caller cannot complete its request.
+
+Run `python -m pytest -q experiments/05_concurrency` from the repository root.
+
+## Experiment #6 — Bounded retries with exponential backoff
+
+```mermaid
+flowchart TD
+    A["Attempt ticket write"] -->|Success| B["Return ticket"]
+    A -->|Error| C{"SQLite busy?"}
+    C -->|No| D["Propagate error"]
+    C -->|Yes| E{"Attempts left?"}
+    E -->|No| D
+    E -->|Yes| F["Wait with jitter and reuse the operation ID"]
+    F --> A
+```
+
+Experiment #5 showed that a writer can encounter a busy database. Here
+`create_with_retry` wraps the same ticket tool and allows **four attempts
+total**. Only SQLite errors with primary code `SQLITE_BUSY` qualify. Conflicts
+and unclassified errors propagate immediately. Use Python 3.11 or later for
+SQLite exception codes.
+
+Each retry waits a random duration from zero up to 50, 100, then 200 ms.
+This spreads out competing retries. SQLite's own lock wait is separate,
+so these delays do not bound total elapsed time.
+
+The tests hold real SQLite locks and set the writer's lock timeout to zero.
+An injected wait function releases the lock for the recovery case or leaves
+it held for the exhaustion case. The tests check the calls and delays without
+sleeping. Run `python -m pytest -q experiments/06_retry_policy`.
+
 ## Limitations
 
 - Ticket creation is a local SQLite-backed mock, not an external ticketing API.
-- Concurrent invocation and database-lock contention are not tested. Uniqueness
-  prevents duplicate rows, but contending requests may fail with a database-lock error.
+- Experiment #5 covers two local threads and a controlled write lock.
+  It does not measure sustained load or contention across machines.
 - Experiment #2 simulates a crash with an exception in the same process.
   The caller must retain the original request for replay. Experiment #4
   explicitly initiates recovery from another process. It does not implement
