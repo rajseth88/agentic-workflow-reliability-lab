@@ -64,7 +64,7 @@ python -m pytest -q experiments/01_idempotency
 ```
 
 Experiments 1–3 and 5 use the dependencies above and Python's built-in SQLite support.
-For Experiment 4 or the full suite, also install the SQLite checkpointer
+For Experiments 4 and 7 or the full suite, also install the SQLite checkpointer
 in the same virtual environment (Python 3.12 recommended).
 
 ```bash
@@ -257,6 +257,42 @@ The tests hold real SQLite locks and set the writer's lock timeout to zero.
 An injected wait function releases the lock for the recovery case or leaves
 it held for the exhaustion case. The tests check the calls and delays without
 sleeping. Run `python -m pytest -q experiments/06_retry_policy`.
+
+## Experiment #7 — Human-in-the-loop approval
+
+```mermaid
+flowchart TD
+    A["Validate synthetic request"] --> B["Checkpoint pending review"]
+    B --> C["Pause and display issue ID and operation ID"]
+    C --> D{"Resume the same thread"}
+    D -->|approved| E["Call the idempotent ticket tool"]
+    E --> F["One committed ticket"]
+    D -->|rejected| G["End without a ticket"]
+    D -->|Invalid decision| H["End without a ticket"]
+```
+
+**Invariant** — The ticket tool may run only after explicit approval.
+Replaying an approval on the completed thread must leave one ticket.
+
+The review node calls `interrupt()` with the request details. LangGraph
+restarts that node on resume, so the write lives in a separate downstream
+node. Only the exact string `approved` routes to it. Rejection and invalid
+input end the review. Use a fresh thread ID for each new review.
+
+```python
+from langgraph.types import Command
+
+config = {"configurable": {"thread_id": "review-007"}}
+request = {"issue_id": "ISSUE-007", "operation_id": "OP-007"}
+pending = graph.invoke(request, config, durability="sync")
+# After the reviewer approves the displayed request:
+result = graph.invoke(Command(resume="approved"), config)
+```
+
+Run `python -m pytest -q experiments/07_human_approval` to exercise the
+SQLite-backed graph. One test pauses in a child process and resumes in the
+parent. The tests simulate reviewer input and sequential duplicate submissions.
+They do not authenticate reviewers or arbitrate simultaneous decisions.
 
 ## Limitations
 
